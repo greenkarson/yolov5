@@ -12,10 +12,11 @@ import torch
 from utils.general import LOGGER, colorstr, cv2
 from utils.loggers.clearml.clearml_utils import ClearmlLogger
 from utils.loggers.wandb.wandb_utils import WandbLogger
+from utils.loggers.mlflow.mlflow_utils import MlflowLogger
 from utils.plots import plot_images, plot_labels, plot_results
 from utils.torch_utils import de_parallel
 
-LOGGERS = ("csv", "tb", "wandb", "clearml", "comet")  # *.csv, TensorBoard, Weights & Biases, ClearML
+LOGGERS = ("csv", "tb", "wandb", "clearml", "comet", "mlflow")  # *.csv, TensorBoard, Weights & Biases, ClearML, MLflow
 RANK = int(os.getenv("RANK", -1))
 
 try:
@@ -25,7 +26,6 @@ except ImportError:
     def SummaryWriter(*args):
         """Fall back to SummaryWriter returning None if TensorBoard is not installed."""
         return None  # None = SummaryWriter(str)
-
 
 try:
     import wandb
@@ -59,6 +59,14 @@ try:
         comet_ml = None
 except (ImportError, AssertionError):
     comet_ml = None
+
+try:
+    if RANK in {0, -1}:
+        import mlflow
+
+        assert hasattr(mlflow, "__version__")  # verify package import not local dir
+except (ImportError, AssertionError):
+    mlflow = None
 
 
 def _json_default(value):
@@ -155,6 +163,12 @@ class Loggers:
         else:
             self.comet_logger = None
 
+        # MLflow
+        if mlflow and 'mlflow' in self.include:
+            self.mlflow = MlflowLogger(self.opt)
+        else:
+            self.mlflow = None
+
     @property
     def remote_dataset(self):
         """Fetches dataset dictionary from remote logging services like ClearML, Weights & Biases, or Comet ML."""
@@ -182,14 +196,13 @@ class Loggers:
         """Callback that runs at the end of pre-training routine, logging label plots if enabled."""
         if self.plots:
             plot_labels(labels, names, self.save_dir)
-            paths = self.save_dir.glob("*labels*.jpg")  # training labels
+            paths = self.save_dir.glob("labels*.jpg")  # training labels
             if self.wandb:
                 self.wandb.log({"Labels": [wandb.Image(str(x), caption=x.name) for x in paths]})
             if self.comet_logger:
                 self.comet_logger.on_pretrain_routine_end(paths)
-            if self.clearml:
-                for path in paths:
-                    self.clearml.log_plot(title=path.stem, plot_path=path)
+            if self.mlflow:
+                [self.mlflow.log_artifacts(x, "labels") for x in paths]
 
     def on_train_batch_end(self, model, ni, imgs, targets, paths, vals):
         """Logs training batch end events, plots images, and updates external loggers with batch-end data."""
@@ -208,6 +221,8 @@ class Loggers:
                     self.wandb.log({"Mosaics": [wandb.Image(str(f), caption=f.name) for f in files if f.exists()]})
                 if self.clearml:
                     self.clearml.log_debug_samples(files, title="Mosaics")
+                if self.mlflow:
+                    [self.mlflow.log_artifacts(f, "train") for f in files if f.exists()]
 
         if self.comet_logger:
             self.comet_logger.on_train_batch_end(log_dict, step=ni)
@@ -239,7 +254,7 @@ class Loggers:
 
     def on_val_end(self, nt, tp, fp, p, r, f1, ap, ap50, ap_class, confusion_matrix):
         """Logs validation results to WandB or ClearML at the end of the validation process."""
-        if self.wandb or self.clearml:
+        if self.wandb or self.clearml or self.mlflow:
             files = sorted(self.save_dir.glob("val*.jpg"))
         if self.wandb:
             self.wandb.log({"Validation": [wandb.Image(str(f), caption=f.name) for f in files]})
@@ -248,6 +263,8 @@ class Loggers:
 
         if self.comet_logger:
             self.comet_logger.on_val_end(nt, tp, fp, p, r, f1, ap, ap50, ap_class, confusion_matrix)
+        if self.mlflow:
+            [self.mlflow.log_artifacts(f, "validation") for f in files if f.exists()]
 
     def on_fit_epoch_end(self, vals, epoch, best_fitness, fi):
         """Callback that logs metrics and saves them to CSV or NDJSON at the end of each fit (train+val) epoch."""
@@ -288,6 +305,12 @@ class Loggers:
         if self.comet_logger:
             self.comet_logger.on_fit_epoch_end(x, epoch=epoch)
 
+        if self.mlflow:
+            self.mlflow.log_metrics(metrics=x, epoch=epoch)
+            if best_fitness == fi:
+                best_results = dict(zip(self.best_keys[1:], vals[3:7]))
+                self.mlflow.log_metrics(best_results, epoch=epoch)
+
     def on_model_save(self, last, epoch, final_epoch, best_fitness, fi):
         """Callback that handles model saving events, logging to Weights & Biases or ClearML if enabled."""
         if (epoch + 1) % self.opt.save_period == 0 and not final_epoch and self.opt.save_period != -1:
@@ -297,6 +320,8 @@ class Loggers:
                 self.clearml.task.update_output_model(
                     model_path=str(last), model_name="Latest Model", auto_delete_file=False
                 )
+            # if self.mlflow:
+            #     self.mlflow.log_model(model_path=last, model_name=f"{self.mlflow.model_name}/last/{epoch}")
 
         if self.comet_logger:
             self.comet_logger.on_model_save(last, epoch, final_epoch, best_fitness, fi)
@@ -337,14 +362,24 @@ class Loggers:
             final_results = dict(zip(self.keys[3:10], results))
             self.comet_logger.on_train_end(files, self.save_dir, last, best, epoch, final_results)
 
+        if self.mlflow:
+            # log stuff
+            [self.mlflow.log_artifacts(f, "results") for f in files if f.exists()]
+            self.mlflow.log_artifacts(self.save_dir / "results.csv", "results")
+            if last.exists():
+                self.mlflow.log_model(model_path=last, model_name=f"{self.mlflow.model_name}_last_{epoch}")
+            if best.exists():
+                self.mlflow.log_model(model_path=best, model_name=f"{self.mlflow.model_name}_best_{epoch}")
+            self.mlflow.finish_run()
+
     def on_params_update(self, params: dict):
         """Updates experiment hyperparameters or configurations in WandB, Comet, or ClearML."""
         if self.wandb:
             self.wandb.wandb_run.config.update(params, allow_val_change=True)
         if self.comet_logger:
             self.comet_logger.on_params_update(params)
-        if self.clearml:
-            self.clearml.task.connect(params)
+        # if self.mlflow:
+        #     self.mlflow.log_metrics(params, is_param=True)
 
 
 class GenericLogger:
@@ -358,7 +393,7 @@ class GenericLogger:
         include:         loggers to include
     """
 
-    def __init__(self, opt, console_logger, include=("tb", "wandb", "clearml")):
+    def __init__(self, opt, console_logger, include=("tb", "wandb", "clearml", "mlflow")):
         """Initializes a generic logger with optional TensorBoard, W&B, and ClearML support."""
         self.save_dir = Path(opt.save_dir)
         self.include = include
@@ -378,20 +413,10 @@ class GenericLogger:
         else:
             self.wandb = None
 
-        if clearml and "clearml" in self.include:
-            try:
-                # Hyp is not available in classification mode
-                hyp = {} if "hyp" not in opt else opt.hyp
-                self.clearml = ClearmlLogger(opt, hyp)
-            except Exception:
-                self.clearml = None
-                prefix = colorstr("ClearML: ")
-                LOGGER.warning(
-                    f"{prefix}WARNING ⚠️ ClearML is installed but not configured, skipping ClearML logging."
-                    f" See https://docs.ultralytics.com/yolov5/tutorials/clearml_logging_integration"
-                )
+        if mlflow and "mlflow" in self.include:
+            self.mlflow = MlflowLogger(opt=opt)
         else:
-            self.clearml = None
+            self.mlflow = None
 
     def log_metrics(self, metrics, epoch):
         """Logs metrics to CSV, TensorBoard, W&B, and ClearML; `metrics` is a dict, `epoch` is an int."""
@@ -409,8 +434,8 @@ class GenericLogger:
         if self.wandb:
             self.wandb.log(metrics, step=epoch)
 
-        if self.clearml:
-            self.clearml.log_scalars(metrics, epoch)
+        if self.mlflow:
+            self.mlflow.log_metrics(metrics, epoch=epoch)
 
     def log_images(self, files, name="Images", epoch=0):
         """Logs images to all loggers with optional naming and epoch specification."""
@@ -424,11 +449,8 @@ class GenericLogger:
         if self.wandb:
             self.wandb.log({name: [wandb.Image(str(f), caption=f.name) for f in files]}, step=epoch)
 
-        if self.clearml:
-            if name == "Results":
-                [self.clearml.log_plot(f.stem, f) for f in files]
-            else:
-                self.clearml.log_debug_samples(files, title=name)
+        if self.mlflow:
+            [self.mlflow.log_artifacts(artifact=f, relpath=f"images/epoch_{str(epoch)}") for f in files]
 
     def log_graph(self, model, imgsz=(640, 640)):
         """Logs model graph to all configured loggers with specified input image size."""
@@ -444,15 +466,15 @@ class GenericLogger:
             art = wandb.Artifact(name=f"run_{wandb.run.id}_model", type="model", metadata=metadata)
             art.add_file(str(model_path))
             wandb.log_artifact(art)
-        if self.clearml:
-            self.clearml.log_model(model_path=model_path, model_name=model_path.stem)
+        if self.mlflow:
+            self.mlflow.log_model(model_path=model_path, model_name=f"{self.mlflow.model_name}/{epoch}")
 
     def update_params(self, params):
         """Updates logged parameters in WandB and/or ClearML if enabled."""
         if self.wandb:
             wandb.run.config.update(params, allow_val_change=True)
-        if self.clearml:
-            self.clearml.task.connect(params)
+        if self.mlflow:
+            self.mlflow.log_params(params=params)
 
 
 def log_tensorboard_graph(tb, model, imgsz=(640, 640)):
